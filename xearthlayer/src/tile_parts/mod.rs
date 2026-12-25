@@ -6,6 +6,8 @@
 //! file, and [`plan_read`], which maps a byte range to the part that covers
 //! it. Sizes come from [`crate::dds::layout`].
 
+mod build;
+
 use crate::coord::{CHUNKS_PER_TILE_SIDE, CHUNK_PIXELS, CHUNK_ZOOM_OFFSET};
 use crate::dds::layout::{chain_len, file_len, full_chain_levels, HEADER_LEN};
 use crate::dds::DdsFormat;
