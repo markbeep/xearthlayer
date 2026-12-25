@@ -409,6 +409,16 @@ not a ratio.
   them builds the whole tile unless it is cached.
 - Built parts are not cached beyond the open that asked for them. Their chunks
   are, in the chunk disk tier.
+- An ancestor chunk in the chunk disk tier that passes the header check but does
+  not decode is not discarded by a part build. That tile's Levels part falls back
+  to the whole tile on every open until the chunk is evicted. The whole tile is
+  then cached and hides it; no wrong pixels are served.
+- The open does not keep the Head part. If a kernel ever splits the first 128 KiB
+  over several reads, each read rebuilds it, from the chunk disk tier (downloaded
+  again only with `--no-cache`). `reads_head` far above `built_head` in the
+  `Tile parts sample` line is the sign.
+- A read that joined another read's build and was cut at that read's deadline is
+  counted as `fallback_build`, not `fallback_deadline`.
 
 ### Synthesized DDS Attributes
 

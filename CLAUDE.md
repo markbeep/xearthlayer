@@ -390,7 +390,7 @@ downloads are bound by connections in flight). The old shared-pool prefetch quot
   part encodes dispatch through `spawn_blocking`, so their sum is the worst-case
   demand for blocking threads (#227)
 - **Tile part encodes**: `tile_parts::PART_ENCODE_PERMITS` = 8, flat, outside the
-  executor's pools, so a part never waits behind whole-tile builds
+  executor's pools, so a part encode does not wait for a whole-tile CPU permit
 
 The `ResourcePool` struct (`executor/resource_pool.rs`) manages concurrency by
 resource type. Each task declares its `ResourceType` and the executor acquires
