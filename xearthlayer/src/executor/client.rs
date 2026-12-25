@@ -38,6 +38,7 @@ use crate::coord::TileCoord;
 use crate::executor::Priority;
 use crate::pinned_budget::PinnedTileBudget;
 use crate::runtime::{DdsResponse, JobRequest, RequestOrigin};
+use crate::tile_parts::TilePartSource;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -188,6 +189,12 @@ pub trait DdsClient: Send + Sync + 'static {
     fn pinned_budget(&self) -> Option<Arc<PinnedTileBudget>> {
         None
     }
+
+    /// The source the mount serves parts of a tile's file from, if any.
+    /// Carried here for the same reason as the budget.
+    fn part_source(&self) -> Option<Arc<dyn TilePartSource>> {
+        None
+    }
 }
 
 // =============================================================================
@@ -222,6 +229,9 @@ pub struct ChannelDdsClient {
     /// Shared with the FUSE filesystem, which pins and releases against it.
     /// Absent for a client with no mount (tests).
     pinned_budget: Option<Arc<PinnedTileBudget>>,
+
+    /// Serves parts of a tile's file to the FUSE filesystem.
+    part_source: Option<Arc<dyn TilePartSource>>,
 }
 
 impl ChannelDdsClient {
@@ -234,12 +244,19 @@ impl ChannelDdsClient {
         Self {
             tx,
             pinned_budget: None,
+            part_source: None,
         }
     }
 
     /// Attaches the pinned-tile budget shared with the FUSE filesystem (#246).
     pub fn with_pinned_budget(mut self, budget: Arc<PinnedTileBudget>) -> Self {
         self.pinned_budget = Some(budget);
+        self
+    }
+
+    /// Attaches the source of tile parts for the FUSE filesystem.
+    pub fn with_part_source(mut self, source: Option<Arc<dyn TilePartSource>>) -> Self {
+        self.part_source = source;
         self
     }
 }
@@ -347,6 +364,10 @@ impl DdsClient for ChannelDdsClient {
 
     fn pinned_budget(&self) -> Option<Arc<PinnedTileBudget>> {
         self.pinned_budget.as_ref().map(Arc::clone)
+    }
+
+    fn part_source(&self) -> Option<Arc<dyn TilePartSource>> {
+        self.part_source.as_ref().map(Arc::clone)
     }
 }
 
@@ -574,6 +595,16 @@ mod tests {
         budget.pin(500);
 
         assert_eq!(held.fraction(), 0.5);
+    }
+
+    #[test]
+    fn the_client_carries_the_part_source_to_the_mount() {
+        let (tx, _rx) = mpsc::channel::<JobRequest>(10);
+        assert!(ChannelDdsClient::new(tx.clone()).part_source().is_none());
+        let source: Arc<dyn TilePartSource> =
+            Arc::new(crate::tile_parts::fake::FakePartSource::default());
+        let client = ChannelDdsClient::new(tx).with_part_source(Some(Arc::clone(&source)));
+        assert!(Arc::ptr_eq(&client.part_source().unwrap(), &source));
     }
 
     /// The mount recovers the budget from the client, because the client is

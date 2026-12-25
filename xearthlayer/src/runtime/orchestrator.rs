@@ -64,6 +64,7 @@ use crate::pinned_budget::PinnedTileBudget;
 use crate::runtime::{
     LocalPrefetchLane, SharedTileProgressTracker, TileProgressSink, TileProgressTracker,
 };
+use crate::tile_parts::stats::start_sample_log;
 
 /// Configuration for the XEarthLayer runtime.
 #[derive(Debug, Clone)]
@@ -265,6 +266,10 @@ impl XEarthLayerRuntime {
         let (demand_daemon_config, prefetch_daemon_config) =
             Self::lane_daemon_configs(daemon_config, &sizing, demand.subscribe());
 
+        // On the demand lane's provider, caches and HTTP permits, and on the
+        // tracker that pauses prefetch: a part being built is demand.
+        let part_source = demand_factory.part_source(demand.clone(), metrics_client.clone());
+
         let (demand_daemon, demand_tx) = Self::build_daemon(
             demand_daemon_config,
             demand_factory,
@@ -295,7 +300,9 @@ impl XEarthLayerRuntime {
         #[cfg(test)]
         let demand_pools = demand_daemon.resource_pools();
         let dds_client = Arc::new(
-            ChannelDdsClient::new(demand_tx).with_pinned_budget(Arc::clone(&pinned_budget)),
+            ChannelDdsClient::new(demand_tx)
+                .with_pinned_budget(Arc::clone(&pinned_budget))
+                .with_part_source(part_source.clone()),
         );
         let prefetch_lane = Arc::new(LocalPrefetchLane::new(
             prefetch_tx,
@@ -306,6 +313,12 @@ impl XEarthLayerRuntime {
 
         // Create shutdown token for coordinating shutdown
         let shutdown_token = CancellationToken::new();
+
+        if let Some(source) = &part_source {
+            // The log spawns its task; this thread may be outside Tokio.
+            let _in_tokio = handle.enter();
+            start_sample_log(Arc::downgrade(source.stats()), shutdown_token.clone());
+        }
 
         // Use handle.spawn() instead of tokio::spawn() so we don't require
         // the calling thread to be in a runtime context.
@@ -490,6 +503,7 @@ impl XEarthLayerRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tile_parts::TilePartSource;
 
     /// Only the prefetch lane waits for executor room. The demand lane keeps
     /// shedding, so a FUSE request on a saturated executor gets its answer at
@@ -520,11 +534,16 @@ mod tests {
     /// Mock job factory whose jobs take `delay` to produce a tile.
     struct MockJobFactory {
         delay: Duration,
+        /// The tracker its part source was asked for with.
+        part_demand: std::sync::OnceLock<DemandTracker>,
     }
 
     impl MockJobFactory {
         fn with_delay(delay: Duration) -> Self {
-            Self { delay }
+            Self {
+                delay,
+                part_demand: std::sync::OnceLock::new(),
+            }
         }
     }
 
@@ -540,6 +559,15 @@ mod tests {
                 priority,
                 delay: self.delay,
             })
+        }
+
+        fn part_source(
+            &self,
+            demand: DemandTracker,
+            _metrics: Option<MetricsClient>,
+        ) -> Option<Arc<dyn TilePartSource>> {
+            let _ = self.part_demand.set(demand);
+            Some(Arc::new(crate::tile_parts::fake::FakePartSource::default()))
         }
     }
 
@@ -638,15 +666,53 @@ mod tests {
     const JOB_DELAY: Duration = Duration::from_millis(50);
 
     fn build_test_runtime() -> XEarthLayerRuntime {
+        build_runtime_with(
+            Arc::new(MockJobFactory::with_delay(JOB_DELAY)),
+            Arc::new(MockJobFactory::with_delay(JOB_DELAY)),
+            tokio::runtime::Handle::current(),
+        )
+    }
+
+    fn build_runtime_with(
+        demand_factory: Arc<MockJobFactory>,
+        prefetch_factory: Arc<MockJobFactory>,
+        handle: tokio::runtime::Handle,
+    ) -> XEarthLayerRuntime {
         XEarthLayerRuntime::new(
-            Arc::new(MockJobFactory::with_delay(JOB_DELAY)),
-            Arc::new(MockJobFactory::with_delay(JOB_DELAY)),
+            demand_factory,
+            prefetch_factory,
             Arc::new(MockMemoryCache),
             Arc::new(NullDdsDiskCache),
             RuntimeConfig::default()
                 .with_sizing(LaneSizing::derive(ResourcePoolConfig::default(), 0.35)),
-            tokio::runtime::Handle::current(),
+            handle,
         )
+    }
+
+    #[tokio::test]
+    async fn the_demand_client_carries_the_factorys_part_source() {
+        let runtime = build_test_runtime();
+        assert!(runtime.dds_client().part_source().is_some());
+    }
+
+    /// A part being built must pause prefetch, so its source gets the
+    /// tracker the prefetch lane's gate reads. A plain test: the runtime may
+    /// be built on a thread outside Tokio.
+    #[test]
+    fn the_part_source_reports_to_the_tracker_that_pauses_prefetch() {
+        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
+        let demand_factory = Arc::new(MockJobFactory::with_delay(JOB_DELAY));
+        let prefetch_factory = Arc::new(MockJobFactory::with_delay(JOB_DELAY));
+        let runtime = build_runtime_with(
+            Arc::clone(&demand_factory),
+            Arc::clone(&prefetch_factory),
+            tokio_runtime.handle().clone(),
+        );
+
+        let part_demand = demand_factory.part_demand.get().expect("asked");
+        let _building = part_demand.begin();
+        assert_eq!(runtime.demand.in_flight(), 1);
+        assert!(prefetch_factory.part_demand.get().is_none());
     }
 
     fn tile_at(i: u32) -> TileCoord {

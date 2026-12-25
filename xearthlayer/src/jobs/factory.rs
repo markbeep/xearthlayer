@@ -27,11 +27,13 @@
 
 use crate::coord::TileCoord;
 use crate::executor::{
-    BlockingExecutor, ChunkProvider, DdsDiskCache, DiskCache, DownloadConfig, MemoryCache,
-    TextureEncoderAsync,
+    BlockingExecutor, ChunkProvider, DdsDiskCache, DemandTracker, DiskCache, DownloadConfig,
+    MemoryCache, TextureEncoderAsync,
 };
 use crate::executor::{Job, Priority};
 use crate::jobs::DdsGenerateJob;
+use crate::metrics::MetricsClient;
+use crate::tile_parts::{ChunkPartSource, TilePartSource};
 use std::sync::Arc;
 
 /// Factory trait for creating DDS generation jobs.
@@ -66,6 +68,17 @@ pub trait DdsJobFactory: Send + Sync + 'static {
         priority: Priority,
         deadline: Option<tokio::time::Instant>,
     ) -> Box<dyn Job>;
+
+    /// A source of tile parts on this factory's provider, caches and HTTP
+    /// permits, which reports its builds to `demand`. `None` for a factory
+    /// without one: every read is then served from the whole tile.
+    fn part_source(
+        &self,
+        _demand: DemandTracker,
+        _metrics: Option<MetricsClient>,
+    ) -> Option<Arc<dyn TilePartSource>> {
+        None
+    }
 }
 
 /// Default factory implementation that creates `DdsGenerateJob` instances.
@@ -234,6 +247,22 @@ where
             Box::new(job)
         }
     }
+
+    fn part_source(
+        &self,
+        demand: DemandTracker,
+        metrics: Option<MetricsClient>,
+    ) -> Option<Arc<dyn TilePartSource>> {
+        Some(Arc::new(ChunkPartSource::new(
+            Arc::clone(&self.provider),
+            Arc::clone(&self.memory_cache),
+            Arc::clone(&self.dds_disk_cache),
+            Arc::clone(&self.disk_cache),
+            self.download_config.clone(), // Clone shares the Arc<Semaphore>
+            demand,
+            metrics,
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -328,6 +357,48 @@ mod tests {
         assert_eq!(job.name(), "MockDdsGenerate");
         assert_eq!(job.priority(), Priority::PREFETCH);
         assert_eq!(factory.jobs_created(), 1);
+    }
+
+    #[test]
+    fn a_factory_that_does_not_say_has_no_part_source() {
+        assert!(MockDdsJobFactory::new()
+            .part_source(DemandTracker::new(), None)
+            .is_none());
+    }
+
+    /// Parts and whole tiles share one connection limit, and a part being
+    /// built counts as demand. With no HTTP permit free the build waits; on
+    /// a semaphore of its own it would reach `StubProvider`, which panics.
+    #[tokio::test(start_paused = true)]
+    async fn the_part_source_uses_the_factorys_permits_and_the_given_tracker() {
+        let config =
+            DownloadConfig::default().with_http_semaphore(Arc::new(tokio::sync::Semaphore::new(0)));
+        let factory = DefaultDdsJobFactory::with_config(
+            Arc::new(StubProvider),
+            Arc::new(HelperProbe {
+                lent: Mutex::new(None),
+            }),
+            Arc::new(StubMemory),
+            Arc::new(StubDdsDisk),
+            Arc::new(StubDisk),
+            Arc::new(StubExecutor),
+            config,
+        );
+        let demand = DemandTracker::new();
+        let source = factory
+            .part_source(demand.clone(), None)
+            .expect("the default factory has one");
+        let tile = TileCoord {
+            row: 100,
+            col: 200,
+            zoom: 12,
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let part = source.part(tile, crate::tile_parts::TilePart::Levels(3), deadline);
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(demand.in_flight(), 1, "the build waits for a permit");
+        assert!(part.await.is_none());
     }
 
     #[test]

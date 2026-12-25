@@ -644,11 +644,13 @@ impl MountManager {
         // The client carries the pinned-tile budget it reports FUSE demand from,
         // so the filesystem accounts against the same one prefetch reads (#246).
         let pinned_budget = dds_client.pinned_budget();
+        let part_source = dds_client.part_source();
 
         let mut ortho_union_fs =
             Fuse3OrthoUnionFS::new((*index_for_prefetch).clone(), dds_client, expected_dds_size)
                 .with_geo_index(Arc::clone(&geo_index))
                 .with_state_observer(state_observer)
+                .with_part_source(part_source)
                 .with_fuse_limits(self.fuse_max_background, self.fuse_congestion_threshold)
                 .with_timeout(Duration::from_secs(self.generation_timeout_secs));
 
