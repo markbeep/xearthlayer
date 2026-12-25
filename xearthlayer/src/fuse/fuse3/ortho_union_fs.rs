@@ -622,11 +622,18 @@ impl Fuse3OrthoUnionFS {
         .flatten();
 
         let Some((part, bytes)) = built else {
-            source.stats().fallback(if Instant::now() >= deadline {
+            let reason = if Instant::now() >= deadline {
                 Fallback::Deadline
             } else {
                 Fallback::Build
-            });
+            };
+            debug!(
+                ?tile,
+                part = ?wanted,
+                ?reason,
+                "Tile part fell back to the whole tile"
+            );
+            source.stats().fallback(reason);
             return None;
         };
         let by = match part {

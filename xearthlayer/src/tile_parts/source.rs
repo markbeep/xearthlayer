@@ -13,7 +13,9 @@ use dashmap::DashMap;
 use futures::future::{try_join_all, BoxFuture, Shared};
 use futures::FutureExt;
 use tokio::sync::Semaphore;
+use tokio::task::JoinError;
 use tokio::time::{timeout_at, Instant};
+use tracing::debug;
 
 use super::build::{encode_part, part_chunks};
 use super::stats::PartStats;
@@ -39,6 +41,10 @@ pub trait TilePartSource: Send + Sync + 'static {
     /// `part` of `tile`, exactly `part.range().len()` bytes, or `None`:
     /// a chunk failed, the encode failed, or `deadline` passed. The caller
     /// then asks for the whole tile.
+    ///
+    /// Concurrent calls for one part share a build, which is cut at its first
+    /// caller's deadline: a caller that joined it can get `None` before its
+    /// own `deadline`.
     ///
     /// Must be called inside a Tokio runtime: the build starts with the call
     /// and runs on when the returned future is dropped.
@@ -160,6 +166,8 @@ impl<P: ChunkProvider, D: DiskCache> PartBuilder<P, D> {
         deadline: Instant,
     ) -> SharedBuild {
         let builder = Arc::clone(builder);
+        let log_failure =
+            move |reason: &&'static str| debug!(?tile, ?part, reason, "Tile part not built");
         tokio::spawn(async move {
             // Made in here, not captured: a runtime shutting down drops the
             // task inside `spawn`, while the caller holds the entry's lock.
@@ -170,19 +178,33 @@ impl<P: ChunkProvider, D: DiskCache> PartBuilder<P, D> {
             let _demand = builder.demand.begin();
             timeout_at(deadline, builder.build(tile, part, deadline))
                 .await
+                .unwrap_or(Err("deadline"))
+                // Logged in here: the callers may have stopped waiting.
+                .inspect_err(log_failure)
+                .ok()
+        })
+        .map(move |built| {
+            built
+                .map_err(|e| join_failure(&e))
+                .inspect_err(log_failure)
                 .ok()
                 .flatten()
         })
-        .map(|built| built.ok().flatten())
         .boxed()
         .shared()
     }
 
-    async fn build(&self, tile: TileCoord, part: TilePart, deadline: Instant) -> Option<Bytes> {
+    /// The part's bytes, or why there are none, for the log.
+    async fn build(
+        &self,
+        tile: TileCoord,
+        part: TilePart,
+        deadline: Instant,
+    ) -> Result<Bytes, &'static str> {
         let start = Instant::now();
         let chunks = part_chunks(tile, part);
         if chunks.is_empty() {
-            return None;
+            return Err("no ancestor tile");
         }
         let downloads = chunks.len() as u32;
         let chunks = try_join_all(chunks.into_iter().map(|chunk| {
@@ -196,15 +218,14 @@ impl<P: ChunkProvider, D: DiskCache> PartBuilder<P, D> {
                 Some(deadline),
                 self.metrics.clone(),
             )
-            .map(|bytes| bytes.ok_or(()))
+            .map(|bytes| bytes.ok_or("a chunk failed"))
         }))
-        .await
-        .ok()?;
+        .await?;
 
         let permit = Arc::clone(&self.encode_permits)
             .acquire_owned()
             .await
-            .ok()?;
+            .map_err(|_| "encode permits closed")?;
         let encoder = Arc::clone(&self.encoder);
         let bytes = tokio::task::spawn_blocking(move || {
             // Held by the encode itself, which a passed deadline does not stop.
@@ -212,9 +233,19 @@ impl<P: ChunkProvider, D: DiskCache> PartBuilder<P, D> {
             encode_part(&encoder, part, &chunks)
         })
         .await
-        .ok()??;
+        .map_err(|e| join_failure(&e))?
+        .ok_or("encode rejected (undecodable chunk or wrong length)")?;
         self.stats.built(part, start.elapsed(), downloads);
-        Some(bytes)
+        Ok(bytes)
+    }
+}
+
+/// Why a task gave no result: it panicked, or the runtime is shutting down.
+fn join_failure(error: &JoinError) -> &'static str {
+    if error.is_panic() {
+        "panic"
+    } else {
+        "cancelled"
     }
 }
 
@@ -526,7 +557,7 @@ mod tests {
             .is_some());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn demand_is_in_flight_while_a_part_builds() {
         let t = source();
         t.provider.sleep_for(Duration::from_millis(50));

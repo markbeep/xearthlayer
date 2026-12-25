@@ -3,10 +3,10 @@
 //! Level `k` of a tile is its ground at chunk zoom `k` lower, so a Levels
 //! part is the whole chain of a small image made of the ancestor's chunks.
 
-use super::{tile_header, TilePart, HEAD_WINDOW, TILE_PIXELS};
+use super::{tile_header, TilePart, HEAD_WINDOW};
 use crate::coord::{TileCoord, CHUNKS_PER_TILE_SIDE, CHUNK_PIXELS};
 use crate::dds::layout::{level_len, HEADER_LEN};
-use crate::dds::{DdsEncoder, DdsFormat};
+use crate::dds::{DdsEncoder, DdsFormat, TILE_PIXELS};
 use crate::tasks::chunk_image;
 use bytes::Bytes;
 use image::RgbaImage;
@@ -125,6 +125,13 @@ mod tests {
                 first.tile.col * 16 + u32::from(first.chunk_col),
                 (TILE.col * 16) >> k
             );
+            if side > 1 {
+                // Row by row: a row/column swap would serve transposed ground.
+                assert_eq!(
+                    (chunks[1].chunk_row, chunks[1].chunk_col),
+                    (first.chunk_row, first.chunk_col + 1)
+                );
+            }
             let last = chunks[chunks.len() - 1];
             assert_eq!(u32::from(last.chunk_row - first.chunk_row), side - 1);
             assert_eq!(u32::from(last.chunk_col - first.chunk_col), side - 1);
@@ -224,5 +231,25 @@ mod tests {
             head[128..],
             pasted(&sixteen, 16, 4096, 256)[128..HEAD_WINDOW]
         );
+    }
+
+    #[test]
+    fn the_head_is_the_start_of_the_whole_tiles_file() {
+        use crate::executor::ChunkResults;
+        use crate::tasks::{chunk_image::test_chunks, tile_chunks::TileChunks};
+        let encoder = DdsEncoder::new(DdsFormat::BC1);
+        let mut chunks = ChunkResults::new();
+        for seed in 0..256u32 {
+            let body = test_chunks::jpeg_of(&test_chunks::textured(seed).into(), 90);
+            chunks.add_success((seed / 16) as u8, (seed % 16) as u8, body);
+        }
+        let first_row: Vec<Bytes> = part_chunks(TILE, TilePart::Head)
+            .iter()
+            .map(|c| Bytes::copy_from_slice(chunks.get(c.chunk_row, c.chunk_col).unwrap()))
+            .collect();
+        let head = encode_part(&encoder, TilePart::Head, &first_row).unwrap();
+        let canvas = crate::dds::assemble_canvas(&TileChunks::new(chunks));
+        let whole = encoder.encode_on_cpu(canvas).unwrap();
+        assert!(head[..] == whole[..HEAD_WINDOW]);
     }
 }

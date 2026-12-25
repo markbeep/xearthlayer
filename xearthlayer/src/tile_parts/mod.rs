@@ -16,12 +16,10 @@ pub mod stats;
 
 pub use source::{ChunkPartSource, TilePartSource, PART_ENCODE_PERMITS};
 
-use crate::coord::{CHUNKS_PER_TILE_SIDE, CHUNK_PIXELS, CHUNK_ZOOM_OFFSET};
+use crate::coord::CHUNK_ZOOM_OFFSET;
 use crate::dds::layout::{chain_len, file_len, full_chain_levels, HEADER_LEN};
-use crate::dds::{DdsFormat, DdsHeader};
+use crate::dds::{DdsFormat, DdsHeader, TILE_PIXELS};
 use std::ops::Range;
-
-const TILE_PIXELS: u32 = CHUNKS_PER_TILE_SIDE * CHUNK_PIXELS;
 
 /// What the kernel reads when X-Plane touches the header of a mapped file:
 /// the first 128 KiB.
@@ -167,8 +165,11 @@ mod tests {
         assert_eq!(plan_read(0, 128, 16), Header);
         assert_eq!(plan_read(4_096, 131_072, 16), Part(Head));
         assert_eq!(plan_read(0, 131_073, 16), Whole);
+        assert_eq!(plan_read(8_388_736, 8_519_808, 16), Part(Levels(1))); // starts exactly at level 1
         assert_eq!(plan_read(11_141_248, TILE_FILE_LEN, 16), Part(Levels(3))); // zoom 12 is below the floor
         assert_eq!(plan_read(11_141_248, TILE_FILE_LEN, 17), Part(Levels(4)));
+        assert_eq!(plan_read(11_141_248, TILE_FILE_LEN, 15), Part(Levels(2))); // 15 - 2 is the floor, 13
+        assert_eq!(plan_read(11_141_248, TILE_FILE_LEN, 14), Part(Levels(1))); // 14 - 1 is the floor, 13
         assert_eq!(plan_read(11_141_248, TILE_FILE_LEN, 13), Whole); // no allowed small source
         assert_eq!(plan_read(11_141_248, TILE_FILE_LEN, 12), Part(Levels(4))); // already the other image set
         assert_eq!(plan_read(11_141_248, TILE_FILE_LEN, 3), Whole); // no ancestor 4 zooms up
