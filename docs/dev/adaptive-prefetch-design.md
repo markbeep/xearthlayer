@@ -282,8 +282,8 @@ shared 1,024, so scaling them made prewarm slower than 0.4.x.
 
 The tokio blocking pool
 covers both lanes: `LaneSizing::blocking_threads_required()` is demand cpu +
-demand disk_io + prefetch cpu + prefetch disk_io + `BLOCKING_POOL_HEADROOM`
-(173 on the reference machine). Admitted prefetch jobs finish after a pause, so
+demand disk_io + prefetch cpu + prefetch disk_io + `PART_ENCODE_PERMITS` +
+`BLOCKING_POOL_HEADROOM` (181 on the reference machine). Admitted prefetch jobs finish after a pause, so
 transient overlap with demand can reach 135% of the old permit totals at the
 default share (150% at the 0.50 ceiling). Under #227 the glibc arena settles at the
 worst peak, so the memory floor should be checked on a flight after changing the

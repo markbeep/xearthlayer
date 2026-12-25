@@ -17,7 +17,6 @@ const _: () =
     assert!(HEADER_LEN + level_len(TILE_PIXELS, HEAD_ROWS, DdsFormat::BC1) >= HEAD_WINDOW);
 
 /// One chunk a part is built from: the tile that owns it and its place in that tile.
-#[allow(dead_code)] // used by the part source (next task)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PartChunk {
     pub tile: TileCoord,
@@ -26,7 +25,6 @@ pub(crate) struct PartChunk {
 }
 
 /// Rows and columns of chunks `part` is built from.
-#[allow(dead_code)] // used by the part source (next task)
 fn chunk_grid(part: TilePart) -> (u32, u32) {
     match part {
         TilePart::Head => (1, CHUNKS_PER_TILE_SIDE),
@@ -37,7 +35,6 @@ fn chunk_grid(part: TilePart) -> (u32, u32) {
 /// The chunks of `part`, row by row. Head: the 16 chunks of `tile`'s first
 /// chunk row. Levels(k): the block of `(16 >> k)` squared chunks of the
 /// ancestor `k` zooms up that covers `tile`. Empty when there is no ancestor.
-#[allow(dead_code)] // used by the part source (next task)
 pub(crate) fn part_chunks(tile: TileCoord, part: TilePart) -> Vec<PartChunk> {
     let (rows, cols) = chunk_grid(part);
     let (owner, first_row, first_col) = match part {
@@ -71,7 +68,6 @@ pub(crate) fn part_chunks(tile: TileCoord, part: TilePart) -> Vec<PartChunk> {
 /// The bytes of `part.range()` from the chunks of `part_chunks`, in its order.
 /// `None` for a wrong chunk count, a chunk that does not decode, or a result
 /// of the wrong length. Blocking CPU work.
-#[allow(dead_code)] // used by the part source (next task)
 pub(crate) fn encode_part(encoder: &DdsEncoder, part: TilePart, chunks: &[Bytes]) -> Option<Bytes> {
     let (rows, cols) = chunk_grid(part);
     if chunks.len() != (rows * cols) as usize {
@@ -161,7 +157,8 @@ mod tests {
     fn a_levels_part_is_the_small_images_whole_chain() {
         let encoder = DdsEncoder::new(DdsFormat::BC1);
         let chunk = crate::tasks::chunk_image::test_chunks::jpeg();
-        let part = encode_part(&encoder, TilePart::Levels(4), &[chunk.clone()]).unwrap();
+        let part =
+            encode_part(&encoder, TilePart::Levels(4), std::slice::from_ref(&chunk)).unwrap();
         assert_eq!(part.len(), 43_704);
         let whole = encoder
             .encode_on_cpu(crate::tasks::chunk_image::decode(&chunk).unwrap())

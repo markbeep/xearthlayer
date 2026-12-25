@@ -48,4 +48,5 @@ pub use cache_gc_batch::{
 pub use cached_tile_probe::{
     tile_already_cached, CachedTileProbeTask, CACHED_TILE_PROBE_TASK, TILE_CACHED_KEY,
 };
+pub(crate) use download_chunks::download_one_chunk;
 pub use download_chunks::DownloadChunksTask;

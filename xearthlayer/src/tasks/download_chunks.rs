@@ -242,6 +242,15 @@ struct AttemptPolicy {
 }
 
 impl AttemptPolicy {
+    fn new(config: &DownloadConfig, deadline: Option<Instant>) -> Self {
+        Self {
+            timeout: config.request_timeout,
+            max_retries: config.max_retries,
+            deadline,
+            permits: Arc::clone(&config.http_semaphore),
+        }
+    }
+
     /// [`hedge_delay`] for an attempt starting now.
     fn hedge_delay_now(&self) -> Option<Duration> {
         let deadline = self.deadline?;
@@ -302,12 +311,7 @@ where
 
     // Use the SHARED semaphore from config - this limits HTTP requests across
     // ALL concurrent tile downloads, not just within this single tile.
-    let policy = Arc::new(AttemptPolicy {
-        timeout: config.request_timeout,
-        max_retries: config.max_retries,
-        deadline,
-        permits: Arc::clone(&config.http_semaphore),
-    });
+    let policy = Arc::new(AttemptPolicy::new(config, deadline));
 
     // Spawn download tasks for all 256 chunks
     for chunk in tile.chunks() {
@@ -380,6 +384,34 @@ where
     }
 
     results
+}
+
+/// One chunk of `tile`: the chunk disk tier first, then the provider under
+/// one of `config`'s HTTP permits, hedged against `deadline` as a demand
+/// tile's chunks are. `None` when every attempt failed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_one_chunk<P, D>(
+    tile: TileCoord,
+    chunk_row: u8,
+    chunk_col: u8,
+    provider: Arc<P>,
+    disk_cache: Arc<D>,
+    config: &DownloadConfig,
+    deadline: Option<Instant>,
+    metrics: Option<MetricsClient>,
+) -> Option<Bytes>
+where
+    P: ChunkProvider,
+    D: DiskCache,
+{
+    let policy = AttemptPolicy::new(config, deadline);
+    let _permit = policy.permits.acquire().await.ok()?;
+    download_chunk_with_cache(
+        tile, chunk_row, chunk_col, provider, disk_cache, &policy, metrics,
+    )
+    .await
+    .ok()
+    .map(|chunk| chunk.data)
 }
 
 /// Downloads a single chunk, checking disk cache first.

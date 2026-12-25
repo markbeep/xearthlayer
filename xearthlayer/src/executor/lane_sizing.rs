@@ -95,12 +95,14 @@ impl LaneSizing {
     }
 
     /// Both lanes dispatch CPU and disk work through `spawn_blocking`, so the
-    /// blocking pool must cover their sum (#227).
+    /// blocking pool must cover their sum (#227), and the part encodes that
+    /// run beside them.
     pub fn blocking_threads_required(&self) -> usize {
         self.demand.cpu
             + self.demand.disk_io
             + self.prefetch.cpu
             + self.prefetch.disk_io
+            + crate::tile_parts::PART_ENCODE_PERMITS
             + BLOCKING_POOL_HEADROOM
     }
 }
@@ -147,7 +149,7 @@ mod tests {
         assert_eq!(sizing.prefetch_http_permits, DEFAULT_MAX_CONCURRENT_HTTP);
         assert_eq!(
             sizing.blocking_threads_required(),
-            40 + 64 + 14 + 23 + BLOCKING_POOL_HEADROOM
+            40 + 64 + 14 + 23 + BLOCKING_POOL_HEADROOM + crate::tile_parts::PART_ENCODE_PERMITS
         );
     }
 

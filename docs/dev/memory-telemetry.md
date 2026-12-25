@@ -364,7 +364,7 @@ Supporting reads:
   same pool via `tokio::fs`. Since #227 the pool is capped rather than left at
   tokio's 512 default. Since #296 the cap is
   `LaneSizing::blocking_threads_required()`: the CPU and disk I/O pool
-  capacities of both lanes plus a reserve, 173 on a 32-core host at the default
+  capacities of both lanes, the tile part encodes and a reserve, 181 on a 32-core host at the default
   `prefetch.capacity_share`. A trace reaching 512 means the cap is not being applied.
 - **`tiles_done` per hour** is the load normaliser. Two traces at wildly
   different tile rates are not telling you about memory, they are telling you
