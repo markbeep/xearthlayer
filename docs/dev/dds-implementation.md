@@ -262,6 +262,22 @@ A 4096×4096 tile carries the full chain, 13 levels down to 1×1:
 - Levels 11 and 12: 2×2 and 1×1, one 8-byte block each (edge-padded to 4×4 before encoding)
 - **Total**: 11,184,824 bytes + 128 byte header = 11,184,952 bytes (`EXPECTED_DDS_SIZE`)
 
+### The layout facts tile parts rest on
+On Linux the FUSE layer serves most reads without building the file (`tile_parts/`,
+[fuse-filesystem.md](fuse-filesystem.md#serving-a-tile-in-parts)). Two facts about
+the format allow it:
+
+- **A level is the tile's ground at a lower zoom.** Level k is `4096 >> k` pixels
+  square, which is what the tile's ground measures at chunk zoom `tile zoom + 4 -
+  k`. So levels k to 12 are the full chain of the image made of the `(16 >> k)`
+  squared chunks at that zoom, without its header: same offsets, same lengths. The
+  pixels are the provider's own downscaling, not `downsample_box_2x` of level 0,
+  so they are not byte for byte the whole tile's.
+- **A level's leading block rows are the encoding of its top pixel rows.** A level
+  stores its 4×4 blocks row by row and BC1 encodes each block alone, so encoding
+  the top 64 pixel rows of level 0 (131,072 bytes) gives the first 131,072 bytes
+  of level 0. The same fact lets the chunk-row build write level 0 in slices.
+
 ### Mipmap Downsample
 `MipmapGenerator::downsample_box_2x` (`dds/mipmap.rs`) builds each level from
 the one above with a 2×2 box filter in linear light, on raw RGBA bytes (#389).

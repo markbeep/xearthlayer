@@ -34,6 +34,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
    - macFUSE readout (#362, diagnostics and log only): the volume is looked up in the mount table (`system::macfuse_mounts_in`, the `fskit` flag on the `mount(8)` line), never asked of fuse3, so `xearthlayer diagnostics` gets the same answer from its own process. After mounting on macOS, `MountManager` waits up to 2 s for the volume and logs `macFUSE FSKit volume mounted` with the macFUSE version (`system::macfuse`, `CFBundleShortVersionString` from the bundle's `Info.plist`), warning when it is missing or lacks `fskit`. The mount folder name is `manager::ORTHO_MOUNT_FOLDER`. The macFUSE smoke tests assert FSKit through the same parser
    - The panic hook (`panic.rs`) reports and never unmounts (#418): it runs before anyone knows whether a panic will be caught, and nearly all are. A main-thread panic unmounts through `MountManager`'s drop as `run` unwinds; the dashboard's startup thread hands its panic to the main thread (`tui_app.rs` `wait_for_init`). See `docs/dev/fuse-filesystem.md` "Panics and the Mount"
    - Virtual DDS files open with `FOPEN_DIRECT_IO` on Linux so every read reaches the handler. macOS serves them through the kernel page cache (direct I/O crashes X-Plane's `mmap` texture loader under macFUSE), so the FUSE read counters under-report there; nothing functional depends on per-read visibility (#204). See `docs/dev/fuse-filesystem.md`
+   - On Linux a virtual ortho DDS is served in parts (`tile_parts/`), because X-Plane maps the file (`mmap`) and the handler sees the kernel's page-fault reads, up to 128 KiB around the page touched: first `0..131072`, then from 64 KiB before the level X-Plane wants. `plan_read` maps a read to the header (a constant), Head (`HEAD_WINDOW`, 128 KiB: the header and the top 64 pixel rows of level 0, from the 16 chunks of the tile's first chunk row), Levels(k) (level k = 1 to 4 to the end of the file, from the `(16 >> k)` squared chunks of the ancestor tile k zooms up, never crossing below chunk zoom `SMALL_LEVEL_FLOOR`, 13, measured on one Bing tile and unverified for other providers) or the whole tile for everything else: level 0 past the head, a tile already whole in memory or on DDS disk, the small levels of a ZL13 tile, a part that failed. A Head read also starts the Levels part a first open reads next. `ChunkPartSource` builds parts outside the executor, on the demand lane's provider, chunk disk tier and HTTP permits, encodes them with ISPC on the CPU under `PART_ENCODE_PERMITS` (8) and holds a `DemandGuard` meanwhile, so prefetch pauses. A part gets half the read's generation timeout (`PART_DEADLINE_SHARE`), the whole tile what is left. An open holds its Levels part; built parts are cached nowhere else, their chunks are. Logged as `Tile parts sample` every 60 s. Prefetch and prewarm still build whole tiles until the prefetch plan lands, so until then the full benefit needs `run --no-prefetch` (or `--no-cache`). macOS keeps whole tiles. See `docs/dev/fuse-filesystem.md` "Serving a Tile in Parts"
 
 2. **Tile Generation** (`xearthlayer/src/jobs/`, `xearthlayer/src/tasks/`)
    - A tile is one `DdsGenerateJob` on an executor lane (item 8): `DownloadChunksTask` downloads its 256 chunks, then `BuildAndCacheDdsTask` wraps them as `TileChunks` (`tasks/tile_chunks.rs`, the chunks as chunk rows) and builds the DDS a chunk row at a time through the executor's encode port (`encode_tile` on `TextureEncoderAsync`, implemented on `DdsEncoder`, items 4 and 8, #449) and writes it to the cache tiers. Prefetch-lane jobs start with `CachedTileProbeTask`
@@ -319,7 +320,7 @@ Uses **Web Mercator** (Slippy Map) projection:
 - Tokio runtime: Multi-threaded async runtime for all I/O
   - Worker threads: tokio default (one per core)
   - Blocking pool: capped at `LaneSizing::blocking_threads_required()`
-    (demand `cpu + disk_io` + prefetch `cpu + disk_io` + `BLOCKING_POOL_HEADROOM`), built by
+    (demand `cpu + disk_io` + prefetch `cpu + disk_io` + `PART_ENCODE_PERMITS` + `BLOCKING_POOL_HEADROOM`), built by
     `runtime::build_service_runtime()` — **not** tokio's 512 default
   - FUSE operations via fuse3 (native async)
   - HTTP downloads via async reqwest
@@ -384,9 +385,12 @@ downloads are bound by connections in flight). The old shared-pool prefetch quot
 - **CPU-bound work** (assemble + encode): `max(num_cpus * 1.25, num_cpus + 2)` shared limiter; a demand tile's build may borrow up to four idle permits for helper threads (#450), never waiting
 - **Disk I/O pool**: `DEFAULT_DISK_IO_CAPACITY` = 64, flat
 - **Tokio blocking pool**: `LaneSizing::blocking_threads_required()` = demand
-  `cpu + disk_io` + prefetch `cpu + disk_io` + `BLOCKING_POOL_HEADROOM`. The CPU
-  and disk I/O pools of both lanes dispatch through `spawn_blocking`, so their
-  sum is the worst-case demand for blocking threads (#227)
+  `cpu + disk_io` + prefetch `cpu + disk_io` + `PART_ENCODE_PERMITS` +
+  `BLOCKING_POOL_HEADROOM`. The CPU and disk I/O pools of both lanes and the tile
+  part encodes dispatch through `spawn_blocking`, so their sum is the worst-case
+  demand for blocking threads (#227)
+- **Tile part encodes**: `tile_parts::PART_ENCODE_PERMITS` = 8, flat, outside the
+  executor's pools, so a part never waits behind whole-tile builds
 
 The `ResourcePool` struct (`executor/resource_pool.rs`) manages concurrency by
 resource type. Each task declares its `ResourceType` and the executor acquires
@@ -495,6 +499,10 @@ xearthlayer-publish --library <gen> <command>              # Any command in anot
 | `xearthlayer/src/fuse/fuse3/` | Fuse3 async multi-threaded filesystem |
 | `xearthlayer/src/fuse/fuse3/shared.rs` | Shared FUSE traits (FileAttrBuilder, DdsRequestor) |
 | `xearthlayer/src/fuse/fuse3/ortho_union_fs.rs` | Consolidated ortho FUSE mount |
+| `xearthlayer/src/tile_parts/mod.rs` | Parts of a virtual DDS: `TilePart`, `plan_read` (which part answers a read), `HEAD_WINDOW`, `SMALL_LEVEL_FLOOR`; pure |
+| `xearthlayer/src/tile_parts/build.rs` | The chunks a part is built from and its bytes from those chunks |
+| `xearthlayer/src/tile_parts/source.rs` | `TilePartSource` trait and `ChunkPartSource`: downloads, shared builds, `PART_ENCODE_PERMITS` |
+| `xearthlayer/src/tile_parts/stats.rs` | `PartStats` and the `Tile parts sample` log line |
 | `xearthlayer/src/paths/` | Path resolution: BaseDirectories, platform layouts, role accessors |
 | `xearthlayer-cli/src/preflight/migrate.rs` | Layout migration check |
 | `xearthlayer-cli/src/preflight/proposal.rs` | Migration decision table and guidance (pure) |

@@ -252,8 +252,8 @@ Names ending `_LIT.dds` are lit textures for night lighting. They get their own 
 | Operation | Behavior |
 |-----------|----------|
 | `open` | Virtual DDS inodes: `VIRTUAL_DDS_OPEN_FLAGS` (platform-dependent, see below) plus a file handle; Real passthrough files: default flags, no handle |
-| `read` | For DDS: slice the handle's tile, producing it on first read; For others: seek and read the requested range |
-| `release` | Drop the handle's tile |
+| `read` | For DDS: on Linux a part of the tile where one covers the read (see [Serving a Tile in Parts](#serving-a-tile-in-parts)), else slice the handle's tile, producing it on the first read that needs it; For others: seek and read the requested range |
+| `release` | Drop the handle's tile and its Levels part |
 
 ### Open Flags for Virtual DDS Files
 
@@ -287,8 +287,8 @@ Both read paths are built around that:
 
 - **Passthrough files** seek to the offset and read only the requested window.
   Reading the whole file to serve one window moved it once per call (#233).
-- **Virtual DDS files** get a handle at `open()`. The first read produces the
-  tile, later reads slice it, and `release()` drops it. Each read used to be a
+- **Virtual DDS files** get a handle at `open()`. The first read that needs the
+  whole tile produces it, later reads slice it, and `release()` drops it. Each read used to be a
   separate executor round trip that cloned the whole tile twice (#234).
 
 `open()` deliberately does **not** produce the tile: generation can take up to
@@ -297,6 +297,118 @@ memory, so past `MAX_PINNED_TILE_BYTES` `open()` stops handing out memoising
 handles and reads fall back to resolving per call -- a throughput bound, never a
 correctness one. `open_dds_handles()` and `pinned_tile_bytes()` report the live
 figures.
+
+### Serving a Tile in Parts
+
+On Linux a read of a virtual ortho DDS is answered from the smallest part of the
+file that covers it, and the whole tile (256 chunks, 11,184,952 bytes) is built
+only when no part does. The code is `tile_parts/`; `read_from_parts` in
+`ortho_union_fs.rs` is its one caller.
+
+**What X-Plane reads.** Measured 2026-12-25 with X-Plane 12.4.4 on Linux, a cold
+load at LSZH, texture setting at full, Bing:
+
+1. X-Plane maps each texture privately (`mmap`, `MAP_PRIVATE`). The handler sees
+   the kernel's page-fault reads, each up to 128 KiB around the page touched, and
+   never a read of the 128-byte header alone.
+2. The first read of every open is `offset 0, size 131072`: the header and the
+   top 64 pixel rows of level 0.
+3. X-Plane then touches the start of the level it wants, and the kernel reads
+   from 64 KiB before it. A touch at level 4 arrives as `offset 11075584, size
+   110592`: the last 65,664 bytes of level 3, then levels 4 to 12.
+4. 2,892 distinct textures were opened. 89.5% of the opens wanted only the 256 px
+   level (level 4) and below; 17 opens (0.5%) read the whole file. Every texture
+   is opened for level 4 first, and a sharper level is a later open, which starts
+   again at offset 0 because direct I/O keeps nothing in the page cache.
+
+**The parts.**
+
+| Part | Bytes | Built from |
+|---|---|---|
+| Header | `0..128` | Nothing: the same for every tile |
+| Head | `0..131072` (`HEAD_WINDOW`) | The 16 chunks of the tile's first chunk row |
+| Levels(k), k = 1 to 4 | Level k to the end of the file | 64, 16, 4 or 1 chunks at chunk zoom `ZL - k`, from the ancestor tile k zooms up |
+
+Why those chunks give those bytes is in
+[dds-implementation.md](dds-implementation.md#the-layout-facts-tile-parts-rest-on).
+
+**Which part answers** (`plan_read`, then `part_answer`):
+
+1. An open that already holds the whole tile slices it.
+2. A read inside the header gets the header.
+3. A read that touches level 0 gets Head when it ends inside the head window,
+   else the whole tile.
+4. Any other read gets Levels(k), with k the largest of 1 to 4 that starts at or
+   before the read and whose chunk zoom is not below `SMALL_LEVEL_FLOOR` (13).
+   With no such k, the whole tile. A tile whose own chunk zoom is below the floor
+   may use any lower zoom, since its imagery is the other set already.
+5. Before a part is built, the memory and DDS disk tiers are asked for the whole
+   tile, once per open. If either has it, the whole tile answers.
+
+The kernel's read-around therefore costs one level: a touch at level 4 of a ZL16
+tile is answered by Levels(3), 4 chunks at zoom 13, and an open that wants level 1
+reads the end of level 0 and builds the whole tile.
+
+A Head read also starts the Levels part a first open reads next
+(`first_open_levels`), so the two download together. The open holds its Levels
+part and builds one at a time; concurrent builds of one part of one tile are
+shared between opens. Parts held by handles do not count in `pinned_tile_bytes()`.
+
+**Where parts are built.** `ChunkPartSource` is not an executor job. It uses the
+demand lane's provider, chunk disk tier and HTTP permits, hedges stalled chunks as
+a demand tile does, and encodes on the CPU (ISPC, whatever `texture.compressor`
+says) under `PART_ENCODE_PERMITS` (8) of its own, which
+`LaneSizing::blocking_threads_required()` counts. A `DemandGuard` is held for the
+whole build, so prefetch pauses.
+
+**The fallback.** A part with a failed or undecodable chunk, of the wrong length
+or not ready in time is answered by the whole tile, with that path's own rules for
+magenta chunks and the placeholder. The part gets the first half of
+`generation.timeout` (`PART_DEADLINE_SHARE`) and the whole tile what is left. A
+reader of another open that joins that whole-tile request through the coalescer
+shares its result, so it can receive the placeholder at the leader's deadline,
+before its own.
+
+**`Tile parts sample`**, one INFO line every 60 s, skipped when nothing happened.
+Each field covers that window only, not the session:
+
+| Field | Meaning |
+|---|---|
+| `reads_header`, `reads_head`, `reads_levels`, `reads_whole` | Reads by what answered them |
+| `built_head`, `head_p50_ms`, `head_p95_ms` | Head parts built, and their build time with downloads |
+| `built_levels`, `levels_p50_ms`, `levels_p95_ms` | The same for Levels parts |
+| `downloads` | Chunks the built parts were made from, those found in the chunk disk tier included |
+| `fallback_build` | Reads the whole tile answered because the part could not be built |
+| `fallback_deadline` | Reads the whole tile answered because the part was not ready in time |
+| `oversized_first_reads` | Opens whose first read starts at 0 and runs past the head window. Anything above 0 means the kernel reads around more than 128 KiB, and those opens build whole tiles |
+
+**Result.** The same LSZH load with `run --no-cache` (no disk cache, prefetch
+off) and `network.connections = low`:
+
+| | Whole tiles | Parts |
+|---|---|---|
+| Whole tiles built during the load | 2,670 | 34 |
+| Chunk downloads | about 810,000 | about 72,000 |
+| Wait | 2.2 s per read, median | Head 46 ms median, 185 ms p95; Levels 35 ms median, 155 ms p95 |
+| Load | Texture reading lasted 330 s | Flying 86.5 s after the flight was requested, part of X-Plane's own startup included |
+
+No part fell back, no first read was larger than 128 KiB, and there was no
+placeholder and no error. The two load times measure different spans, so they are
+not a ratio.
+
+**Limits.**
+
+- Linux only. macOS serves these files through the page cache and keeps whole
+  tiles (`with_part_source` drops the source there).
+- Prefetch and prewarm still build whole tiles, until the follow-up plan. Until
+  then the full benefit needs `run --no-prefetch`, or `--no-cache`, which turns
+  prefetch off too.
+- The floor of chunk zoom 13 was measured on one Bing tile, where zoom 12 is a
+  different image set. It is unverified for other providers.
+- A ZL13 tile has no allowed source for its small levels, so an open that reads
+  them builds the whole tile unless it is cached.
+- Built parts are not cached beyond the open that asked for them. Their chunks
+  are, in the chunk disk tier.
 
 ### Synthesized DDS Attributes
 
@@ -454,6 +566,11 @@ xearthlayer/src/
 │   │   └── ortho_union_fs.rs   # Consolidated ortho mount
 │   ├── filename.rs         # DDS filename parsing
 │   └── placeholder.rs      # Magenta placeholder: header + one BC1 block repeated, built at service start
+├── tile_parts/
+│   ├── mod.rs              # The parts of a tile's file, and which part answers a read
+│   ├── build.rs            # A part's chunks, and its bytes from them
+│   ├── source.rs           # TilePartSource, ChunkPartSource
+│   └── stats.rs            # Tile parts sample
 ├── ortho_union/
 │   ├── mod.rs              # Module exports
 │   ├── index.rs            # OrthoUnionIndex (tile → source mapping)
@@ -502,6 +619,7 @@ xearthlayer/src/
 | Type | Module | Purpose |
 |------|--------|---------|
 | `Fuse3OrthoUnionFS` | `fuse/fuse3/ortho_union_fs.rs` | Consolidated FUSE filesystem |
+| `TilePartSource` | `tile_parts/source.rs` | Builds the parts of a tile that answer most reads |
 | `OrthoUnionIndex` | `ortho_union/index.rs` | Maps files to sources with priority |
 | `MountManager` | `manager/mounts.rs` | Orchestrates consolidated mounting |
 | `DdsHandler` | `service/dds_handler.rs` | Async DDS generation pipeline |

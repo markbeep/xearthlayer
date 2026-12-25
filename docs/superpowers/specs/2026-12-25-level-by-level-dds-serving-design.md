@@ -157,7 +157,9 @@ For a read of `start .. end` (clamped to the file):
 
 1. If the whole tile is already at hand (this open holds it, or the memory tier
    or the DDS disk tier has it), take the whole-tile path. It is cached and it
-   is the best data.
+   is the best data. As built, the tiers are asked once per open, and only when
+   a part is about to answer: a header read (rule 2) gets the constant either
+   way.
 2. `end <= 128`: the header, a constant.
 3. The read touches level 0. If `end <= 131072`, **Head**. Otherwise **Whole**.
 4. Otherwise let `t` be the largest level the read touches (the level holding
@@ -166,7 +168,11 @@ For a read of `start .. end` (clamped to the file):
    **Levels(k)**.
 5. A part that fails to build (a chunk failed, a wrong length, the deadline)
    falls back to **Whole** within the same deadline. The whole-tile path keeps
-   its own rules for magenta chunks and the placeholder.
+   its own rules for magenta chunks and the placeholder. As built, the part gets
+   the first half of the read's generation timeout and the whole-tile fallback
+   what is left. A reader of another open that joins that fallback through the
+   request coalescer can therefore receive the placeholder at the leader's
+   deadline, before its own.
 
 Because the kernel reads from 64 KiB before the level X-Plane touched (fact 3),
 rule 4 builds one level larger than X-Plane wanted. That is accepted: see
@@ -186,8 +192,9 @@ Levels part, the one a level-4 touch maps to, and the read that follows joins
 it instead of starting it. In the spike the two ran one after the other, about
 55 ms and 65 ms, and X-Plane's loader threads waited on both.
 
-A build is remembered for the open that asked for it, so the several kernel
-reads of one open build once, and concurrent builds of the same part of the
+A Levels build is remembered for the open that asked for it, so the several
+kernel reads of one open build it once (a Head is not kept: one read covers it),
+and concurrent builds of the same part of the
 same tile are shared. Built parts are not kept beyond that: rebuilding a Head
 or Levels(3) from chunks in the chunk disk tier costs a few milliseconds, and
 keeping them for a whole load would cost about 0.9 GB.
@@ -257,10 +264,11 @@ before.
 
 The spike's per-read log line goes. In its place, one summary line a minute
 while there is activity (as the other samples do): reads by the part that
-answered them, parts built by kind with their median and p95 time, part
-downloads, fallbacks to Whole by reason, and opens whose first read at offset
-0 was larger than 128 KiB. That last count is the signal that a kernel is
-reading around more than expected and every open is falling back.
+answered them, parts built by kind with their median and p95 time, the chunks
+they were built from (chunk disk hits included), fallbacks to Whole by reason,
+and opens whose first read at offset 0 was larger than 128 KiB. That last count
+is the signal that a kernel is reading around more than expected and every open
+is falling back.
 
 ## Order of work
 
