@@ -47,6 +47,7 @@ pub mod runtime;
 pub mod service;
 pub mod system;
 pub mod tasks;
+pub mod tile_parts;
 pub mod time;
 pub mod update;
 pub mod xplane;
