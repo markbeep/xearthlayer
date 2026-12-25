@@ -37,7 +37,7 @@
 //! missing textures dynamically using its configured imagery provider.
 
 use super::inode::InodeManager;
-use super::shared::{DdsRequestor, FileAttrBuilder, VirtualDdsConfig, TTL};
+use super::shared::{chunk_to_tile_coords, DdsRequestor, FileAttrBuilder, VirtualDdsConfig, TTL};
 use super::types::{Fuse3Error, Fuse3Result};
 use crate::coord::TileCoord;
 use crate::executor::{DdsClient, StorageConcurrencyLimiter};
@@ -49,6 +49,10 @@ use crate::night::{BlackLitSource, LitTextureSource};
 use crate::ortho_union::OrthoUnionIndex;
 use crate::pinned_budget::PinnedTileBudget;
 use crate::prefetch::{PrefetchStateObserver, TileRequestCallback};
+use crate::tile_parts::stats::{Fallback, ReadAnswer};
+use crate::tile_parts::{
+    first_open_levels, plan_read, tile_header, ReadPlan, TilePart, TilePartSource, TILE_FILE_LEN,
+};
 use bytes::Bytes;
 use dashmap::DashMap;
 use fuse3::raw::prelude::*;
@@ -68,7 +72,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
+use tokio::time::Instant;
 use tracing::{debug, trace, warn, Instrument};
 
 /// Per-open state for one virtual DDS file.
@@ -79,7 +84,83 @@ struct DdsHandle {
     /// `Bytes`: the handle shares the cache's allocation rather than owning
     /// a copy, and `Bytes::slice` serves a ranged read without allocating.
     tile: OnceCell<Bytes>,
+    /// The Levels part built for this open: its first level and its bytes.
+    /// Locked while a part is built, so one open builds one at a time.
+    levels: Mutex<Option<(u8, Bytes)>>,
+    /// Whether the whole tile was cached when a part was first wanted.
+    whole_cached: OnceCell<bool>,
+    /// Whether this handle has been read.
+    read_before: AtomicBool,
 }
+
+impl DdsHandle {
+    fn new(coords: DdsFilename) -> Self {
+        Self {
+            coords,
+            tile: OnceCell::new(),
+            levels: Mutex::new(None),
+            whole_cached: OnceCell::new(),
+            read_before: AtomicBool::new(false),
+        }
+    }
+
+    /// A Levels part that holds level `k`, and the part it is: the held one
+    /// if it starts there or earlier, else `Levels(k)`, built and held.
+    async fn levels_part(
+        &self,
+        source: &dyn TilePartSource,
+        tile: TileCoord,
+        k: u8,
+        deadline: Instant,
+    ) -> Option<(TilePart, Bytes)> {
+        let mut held = self.levels.lock().await;
+        if let Some((first, bytes)) = held.as_ref().filter(|(first, _)| *first <= k) {
+            return Some((TilePart::Levels(*first), bytes.clone()));
+        }
+        let part = TilePart::Levels(k);
+        let bytes = build_part(source, tile, part, deadline).await?;
+        *held = Some((k, bytes.clone()));
+        Some((part, bytes))
+    }
+
+    /// Build the Levels part a first open reads next, unless one is held.
+    fn start_first_open_levels(
+        self: &Arc<Self>,
+        source: &Arc<dyn TilePartSource>,
+        tile: TileCoord,
+        deadline: Instant,
+    ) {
+        let Some(part @ TilePart::Levels(k)) = first_open_levels(self.coords.zoom) else {
+            return;
+        };
+        let (handle, source) = (Arc::clone(self), Arc::clone(source));
+        tokio::spawn(async move {
+            let mut held = handle.levels.lock().await;
+            if held.is_none() {
+                *held = build_part(&*source, tile, part, deadline)
+                    .await
+                    .map(|bytes| (k, bytes));
+            }
+        });
+    }
+}
+
+/// `part` from `source`, or `None` unless it has exactly the part's length.
+async fn build_part(
+    source: &dyn TilePartSource,
+    tile: TileCoord,
+    part: TilePart,
+    deadline: Instant,
+) -> Option<Bytes> {
+    source
+        .part(tile, part, deadline)
+        .await
+        .filter(|bytes| bytes.len() == part.range().len())
+}
+
+/// Parts get this fraction of a read's time, one over it; the whole tile that
+/// answers when a part does not gets the rest.
+const PART_DEADLINE_SHARE: u32 = 2;
 
 /// FUSE open flag: bypass kernel page cache for this file.
 ///
@@ -169,6 +250,9 @@ pub struct Fuse3OrthoUnionFS {
     /// `lit_source.wants_dsf_hints()`, read once in `with_lit_source`. While
     /// `false`, `lookup` and `open` do nothing about DSFs but test this.
     dsf_hints: bool,
+    /// Builds the parts of a tile that answer most reads. `None`: every read
+    /// takes the whole tile.
+    part_source: Option<Arc<dyn TilePartSource>>,
     /// Per-open state for virtual DDS files, keyed by file handle.
     ///
     /// The kernel caps each FUSE read at 1 MiB, so X-Plane reading one 11.17 MB
@@ -250,6 +334,7 @@ impl Fuse3OrthoUnionFS {
             request_coalescer,
             lit_source: Arc::new(BlackLitSource),
             dsf_hints: false,
+            part_source: None,
             dds_handles: DashMap::new(),
             next_fh: AtomicU64::new(1),
             pinned: Arc::new(PinnedTileBudget::new()),
@@ -287,6 +372,7 @@ impl Fuse3OrthoUnionFS {
             request_coalescer,
             lit_source: Arc::new(BlackLitSource),
             dsf_hints: false,
+            part_source: None,
             dds_handles: DashMap::new(),
             next_fh: AtomicU64::new(1),
             pinned: Arc::new(PinnedTileBudget::new()),
@@ -313,6 +399,13 @@ impl Fuse3OrthoUnionFS {
     pub fn with_lit_source(mut self, source: Arc<dyn LitTextureSource>) -> Self {
         self.dsf_hints = source.wants_dsf_hints();
         self.lit_source = source;
+        self
+    }
+
+    /// Serve the header, the head window and the small levels from `source`.
+    /// Kept only on Linux: it needs every read to reach the handler.
+    pub fn with_part_source(mut self, source: Option<Arc<dyn TilePartSource>>) -> Self {
+        self.part_source = source.filter(|_| cfg!(target_os = "linux"));
         self
     }
 
@@ -435,15 +528,113 @@ impl Fuse3OrthoUnionFS {
     /// `lookup()`, not here.
     ///
     /// This is the composition point: GeoIndex (geography) + OrthoUnionIndex (files).
-    /// Produce a whole DDS tile.
+    /// Produce a whole DDS tile, or the placeholder at `deadline`.
     ///
     /// Called once per open when the handle memoises, once per read when it
     /// does not.
-    async fn resolve_tile(&self, coords: &DdsFilename) -> Bytes {
+    async fn resolve_tile_until(&self, coords: &DdsFilename, deadline: Instant) -> Bytes {
         // request_dds parses a filename; Display carries the correct zoom.
-        self.request_dds(&format!("{}.dds", coords))
+        self.request_dds(&format!("{}.dds", coords), deadline)
             .await
             .unwrap_or_else(get_default_placeholder)
+    }
+
+    /// Answer a read of `start..end` of a virtual ortho DDS without its whole
+    /// tile, and count what answered it. `None`: the whole tile answers.
+    async fn read_from_parts(
+        &self,
+        coords: &DdsFilename,
+        handle: Option<&Arc<DdsHandle>>,
+        start: usize,
+        end: usize,
+        deadline: Instant,
+    ) -> Option<Bytes> {
+        let source = self
+            .part_source
+            .as_ref()
+            .filter(|_| self.virtual_dds_config.size() == TILE_FILE_LEN as u64)?;
+        let answer = self
+            .part_answer(source, coords, handle, start, end, deadline)
+            .await;
+        source
+            .stats()
+            .read(answer.as_ref().map_or(ReadAnswer::Whole, |(by, _)| *by));
+        answer.map(|(_, bytes)| bytes)
+    }
+
+    /// The bytes of `read_from_parts` and which part they are from.
+    async fn part_answer(
+        &self,
+        source: &Arc<dyn TilePartSource>,
+        coords: &DdsFilename,
+        handle: Option<&Arc<DdsHandle>>,
+        start: usize,
+        end: usize,
+        deadline: Instant,
+    ) -> Option<(ReadAnswer, Bytes)> {
+        let first_read = handle.is_some_and(|h| !h.read_before.swap(true, Ordering::Relaxed));
+        if handle.is_some_and(|h| h.tile.initialized()) {
+            return None;
+        }
+        let end = end.min(TILE_FILE_LEN);
+        let wanted = match plan_read(start, end, coords.zoom) {
+            ReadPlan::Header => {
+                let header = Bytes::from(tile_header()).slice(start..end);
+                return Some((ReadAnswer::Header, header));
+            }
+            ReadPlan::Whole => {
+                if first_read && start == 0 {
+                    source.stats().oversized_first_read();
+                }
+                return None;
+            }
+            ReadPlan::Part(part) => part,
+        };
+
+        let tile = chunk_to_tile_coords(coords);
+        let whole_cached = match handle {
+            Some(h) => {
+                *h.whole_cached
+                    .get_or_init(|| source.whole_cached(tile))
+                    .await
+            }
+            None => source.whole_cached(tile).await,
+        };
+        if whole_cached {
+            return None;
+        }
+
+        // The timeout bounds the wait for a part another read is building.
+        let built = tokio::time::timeout_at(deadline, async {
+            match (wanted, handle) {
+                (TilePart::Levels(k), Some(h)) => h.levels_part(&**source, tile, k, deadline).await,
+                (part, _) => {
+                    if let (TilePart::Head, Some(h)) = (part, handle) {
+                        h.start_first_open_levels(source, tile, deadline);
+                    }
+                    let bytes = build_part(&**source, tile, part, deadline).await?;
+                    Some((part, bytes))
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some((part, bytes)) = built else {
+            source.stats().fallback(if Instant::now() >= deadline {
+                Fallback::Deadline
+            } else {
+                Fallback::Build
+            });
+            return None;
+        };
+        let by = match part {
+            TilePart::Head => ReadAnswer::Head,
+            TilePart::Levels(_) => ReadAnswer::Levels,
+        };
+        let from = part.range().start;
+        Some((by, bytes.slice(start - from..end - from)))
     }
 
     /// Publish the handle gauge. Called on open and release -- two events per
@@ -593,9 +784,9 @@ impl Fuse3OrthoUnionFS {
     /// Request DDS generation by filename string.
     ///
     /// Wrapper around the trait method that parses the filename first.
-    async fn request_dds(&self, name_str: &str) -> Option<Bytes> {
+    async fn request_dds(&self, name_str: &str, deadline: Instant) -> Option<Bytes> {
         let coords = parse_dds_filename(name_str).ok()?;
-        Some(self.request_dds_impl(&coords).await)
+        Some(self.request_dds_until(&coords, deadline).await)
     }
 }
 
@@ -898,16 +1089,33 @@ impl Filesystem for Fuse3OrthoUnionFS {
 
             let fuse_read_span = tracing::debug_span!(target: "profiling", "fuse_read", ino = ino, offset = offset, size = size,);
 
+            let handle = self.dds_handles.get(&fh).map(|h| Arc::clone(&h));
+
+            // One deadline for the read, whatever ends up answering it.
+            let now = Instant::now();
+            let deadline = now + self.generation_timeout;
+            let part_deadline = now + self.generation_timeout / PART_DEADLINE_SHARE;
+
+            let offset = offset as usize;
+            let end = offset.saturating_add(size as usize);
+
+            if let Some(data) = self
+                .read_from_parts(&coords, handle.as_ref(), offset, end, part_deadline)
+                .instrument(fuse_read_span.clone())
+                .await
+            {
+                self.record_read(data.len() as u64, data.len() as u64, true);
+                return Ok(ReplyData { data });
+            }
+
             // Resolve the tile once per open. The kernel splits one X-Plane
             // texture read into 12-23 ranged calls (1 MiB ceiling), and this
             // branch used to re-enter the executor on every one of them.
-            let handle = self.dds_handles.get(&fh).map(|h| Arc::clone(&h));
-
             let tile = match handle {
                 Some(handle) => handle
                     .tile
                     .get_or_init(|| async {
-                        let data = self.resolve_tile(&handle.coords).await;
+                        let data = self.resolve_tile_until(&handle.coords, deadline).await;
                         self.pinned.pin(data.len() as u64);
                         // Report here, not at open(): the tile is produced
                         // on first read, so a gauge sampled only at open
@@ -922,13 +1130,14 @@ impl Filesystem for Fuse3OrthoUnionFS {
                 // open() time, or the kernel sent a read we cannot attribute.
                 // Serve it the old way rather than fail -- a missing handle
                 // must never become a black texture.
-                None => self.resolve_tile(&coords).instrument(fuse_read_span).await,
+                None => {
+                    self.resolve_tile_until(&coords, deadline)
+                        .instrument(fuse_read_span)
+                        .await
+                }
             };
 
-            let offset = offset as usize;
-            let size = size as usize;
-
-            let end = std::cmp::min(offset.saturating_add(size), tile.len());
+            let end = end.min(tile.len());
             // Refcount, not memcpy: the reply borrows the tile's allocation and
             // the kernel gets its window without one byte being copied (#237).
             let slice = if offset < end {
@@ -1263,13 +1472,8 @@ impl Filesystem for Fuse3OrthoUnionFS {
         }
 
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.dds_handles.insert(
-            fh,
-            Arc::new(DdsHandle {
-                coords,
-                tile: OnceCell::new(),
-            }),
-        );
+        self.dds_handles
+            .insert(fh, Arc::new(DdsHandle::new(coords)));
 
         self.report_handle_gauge();
 
@@ -1350,7 +1554,6 @@ impl Filesystem for Fuse3OrthoUnionFS {
 
 #[cfg(test)]
 mod tests {
-    use super::super::shared::chunk_to_tile_coords;
     use super::*;
     use crate::coord::TileCoord;
     use crate::executor::{DdsClientError, Priority};
@@ -1760,6 +1963,14 @@ mod tests {
         Arc<std::sync::atomic::AtomicUsize>,
         TempDir,
     ) {
+        let (client, requests) = CountingDdsClient::new();
+        let (fs, temp) = virtual_dds_fs(client);
+        (fs, requests, temp)
+    }
+
+    /// A filesystem over one empty package whose virtual tiles come from
+    /// `client`.
+    fn virtual_dds_fs(client: Arc<dyn DdsClient>) -> (Fuse3OrthoUnionFS, TempDir) {
         let temp = TempDir::new().unwrap();
         let pkg_dir = temp.path().join("test_ortho");
         std::fs::create_dir_all(pkg_dir.join("Earth nav data/+40-080")).unwrap();
@@ -1771,21 +1982,23 @@ mod tests {
             .add_package(pkg)
             .build()
             .unwrap();
-
-        let (client, requests) = CountingDdsClient::new();
         let fs = Fuse3OrthoUnionFS::new(index, client, crate::fuse::EXPECTED_DDS_SIZE);
-        (fs, requests, temp)
+        (fs, temp)
+    }
+
+    /// The name `virtual_inode` stands for.
+    fn dds_filename() -> DdsFilename {
+        DdsFilename {
+            row: 12754,
+            col: 5279,
+            zoom: 16,
+            map_type: "BI".to_string(),
+            kind: TextureKind::Ortho,
+        }
     }
 
     fn virtual_inode(fs: &Fuse3OrthoUnionFS) -> u64 {
-        fs.inode_manager
-            .create_virtual_inode(crate::fuse::DdsFilename {
-                row: 12754,
-                col: 5279,
-                zoom: 16,
-                map_type: "BI".to_string(),
-                kind: crate::fuse::TextureKind::Ortho,
-            })
+        fs.inode_manager.create_virtual_inode(dds_filename())
     }
 
     fn lit_name() -> &'static std::ffi::OsStr {
@@ -3486,5 +3699,350 @@ mod tests {
             "serving a prefetched tile from cache is the system working — \
              the region must keep its state"
         );
+    }
+
+    // ========================================================================
+    // Reads served from parts of the tile
+    // ========================================================================
+
+    // On macOS only one of these tests runs, and it needs few of the helpers.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+    mod parts {
+        use super::*;
+        use crate::tile_parts::fake::FakePartSource;
+        use crate::tile_parts::{TilePart, TilePartSource};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::Mutex;
+
+        fn parts_fixture() -> (
+            Fuse3OrthoUnionFS,
+            Arc<AtomicUsize>,
+            Arc<FakePartSource>,
+            TempDir,
+        ) {
+            let (fs, requests, temp) = virtual_dds_fixture();
+            let fake = Arc::new(FakePartSource::default());
+            let fs = fs.with_part_source(Some(Arc::clone(&fake) as _));
+            (fs, requests, fake, temp)
+        }
+
+        async fn read_at(
+            fs: &Fuse3OrthoUnionFS,
+            ino: u64,
+            fh: u64,
+            offset: u64,
+            size: u32,
+        ) -> Bytes {
+            fs.read(test_request(), ino, fh, offset, size)
+                .await
+                .unwrap()
+                .data
+        }
+
+        fn virtual_inode_at_zoom(fs: &Fuse3OrthoUnionFS, zoom: u8) -> u64 {
+            fs.inode_manager.create_virtual_inode(DdsFilename {
+                zoom,
+                ..dds_filename()
+            })
+        }
+
+        /// Answers with a whole tile and records the deadline of each request.
+        struct DeadlineRecordingClient {
+            deadlines: Arc<Mutex<Vec<tokio::time::Instant>>>,
+        }
+
+        impl DdsClient for DeadlineRecordingClient {
+            fn submit(&self, _request: JobRequest) -> Result<(), DdsClientError> {
+                Ok(())
+            }
+
+            fn request_dds(
+                &self,
+                tile: TileCoord,
+                cancellation: CancellationToken,
+                deadline: tokio::time::Instant,
+            ) -> oneshot::Receiver<DdsResponse> {
+                self.deadlines.lock().unwrap().push(deadline);
+                CountingDdsClient::new()
+                    .0
+                    .request_dds(tile, cancellation, deadline)
+            }
+
+            fn request_dds_with_options(
+                &self,
+                tile: TileCoord,
+                _priority: Priority,
+                _origin: RequestOrigin,
+                cancellation: CancellationToken,
+            ) -> oneshot::Receiver<DdsResponse> {
+                self.request_dds(tile, cancellation, tokio::time::Instant::now())
+            }
+
+            fn is_connected(&self) -> bool {
+                true
+            }
+        }
+
+        fn deadline_recording_fixture() -> (
+            Fuse3OrthoUnionFS,
+            Arc<Mutex<Vec<tokio::time::Instant>>>,
+            TempDir,
+        ) {
+            let deadlines = Arc::default();
+            let (fs, temp) = virtual_dds_fs(Arc::new(DeadlineRecordingClient {
+                deadlines: Arc::clone(&deadlines),
+            }));
+            (fs, deadlines, temp)
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_header_read_needs_neither_a_part_nor_the_tile() {
+            let (fs, requests, fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            let data = read_at(&fs, ino, fh, 0, 128).await;
+            assert_eq!(
+                data[..],
+                crate::dds::DdsHeader::new(4096, 4096, 13, crate::dds::DdsFormat::BC1).to_bytes()[..]
+            );
+            assert_eq!(requests.load(SeqCst), 0);
+            assert!(fake.asked().is_empty());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn the_first_128_kib_is_served_from_the_head_part() {
+            let (fs, requests, fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            let data = read_at(&fs, ino, fh, 0, 131_072).await;
+            assert_eq!(data.len(), 131_072);
+            assert_eq!(data[1000], (1000 % 251) as u8);
+            assert_eq!(requests.load(SeqCst), 0);
+            assert!(fake.asked().iter().any(|&(_, part)| part == TilePart::Head));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_read_inside_the_head_window_is_sliced_at_its_offset() {
+            let (fs, _requests, _fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            let data = read_at(&fs, ino, fh, 65_536, 65_536).await;
+            assert_eq!(data.len(), 65_536);
+            assert_eq!(data[0], (65_536 % 251) as u8);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_small_level_read_is_served_from_its_levels_part() {
+            let (fs, requests, fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            // The kernel asks for 110,592 bytes; 109,368 are left.
+            let data = read_at(&fs, ino, fh, 11_075_584, 110_592).await;
+            assert_eq!(data.len(), 109_368);
+            assert_eq!(data[0], (11_075_584 % 251) as u8);
+            assert_eq!(requests.load(SeqCst), 0);
+            assert_eq!(fake.count(TilePart::Levels(3)), 1);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_head_read_starts_the_first_open_levels_and_the_open_builds_them_once() {
+            let (fs, _requests, fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            read_at(&fs, ino, fh, 0, 131_072).await;
+            fake.wait_for(TilePart::Levels(3)).await; // asked for with no level read yet
+            read_at(&fs, ino, fh, 11_075_584, 110_592).await;
+            read_at(&fs, ino, fh, 11_116_544, 69_632).await;
+            assert_eq!(fake.count(TilePart::Levels(3)), 1);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_read_of_level_zero_past_the_head_takes_the_whole_tile() {
+            let (fs, requests, _fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            let data = read_at(&fs, ino, fh, 131_072, 131_072).await;
+            assert_eq!(data[5], (131_077u32) as u8);
+            assert_eq!(requests.load(SeqCst), 1);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_cached_whole_tile_is_preferred_to_parts() {
+            let (fs, requests, fake, _t) = parts_fixture();
+            fake.set_whole_cached(true);
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            let data = read_at(&fs, ino, fh, 0, 131_072).await;
+            assert_eq!(data[1000], 1000u32 as u8);
+            assert_eq!(requests.load(SeqCst), 1);
+            assert!(fake.asked().is_empty());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_failed_part_falls_back_to_the_whole_tile() {
+            for break_it in [FakePartSource::fail, FakePartSource::short] {
+                let (fs, requests, fake, _t) = parts_fixture();
+                break_it(&fake);
+                let ino = virtual_inode(&fs);
+                let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+                let data = read_at(&fs, ino, fh, 11_075_584, 110_592).await;
+                assert_eq!(data.len(), 109_368);
+                assert_eq!(data[0], 11_075_584u32 as u8);
+                assert_eq!(requests.load(SeqCst), 1);
+                assert_eq!(fake.stats().take_sample().unwrap().fallback_build, 1);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_read_without_a_handle_is_still_served_from_parts() {
+            let (fs, requests, fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let data = read_at(&fs, ino, 0, 11_075_584, 110_592).await; // fh 0: no memo
+            assert_eq!(data[0], (11_075_584 % 251) as u8);
+            assert_eq!(requests.load(SeqCst), 0);
+            assert_eq!(fake.count(TilePart::Levels(3)), 1);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_zl13_tile_reads_its_small_levels_from_the_whole_tile() {
+            let (fs, requests, fake, _t) = parts_fixture();
+            let ino = virtual_inode_at_zoom(&fs, 13);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            read_at(&fs, ino, fh, 11_075_584, 110_592).await;
+            assert_eq!(requests.load(SeqCst), 1);
+            assert_eq!(fake.count(TilePart::Levels(1)), 0);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_oversized_first_read_is_served_whole_and_counted() {
+            let (fs, requests, fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            let data = read_at(&fs, ino, fh, 0, 1_048_576).await;
+            assert_eq!(data.len(), 1_048_576);
+            assert_eq!(data[1000], 1000u32 as u8);
+            assert_eq!(requests.load(SeqCst), 1);
+            assert_eq!(fake.stats().take_sample().unwrap().oversized_first_reads, 1);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn reads_are_counted_by_what_answered_them() {
+            let (fs, _requests, fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            read_at(&fs, ino, fh, 0, 131_072).await;
+            read_at(&fs, ino, fh, 11_075_584, 110_592).await;
+            let s = fake.stats().take_sample().unwrap();
+            assert_eq!((s.reads_head, s.reads_levels, s.reads_whole), (1, 1, 0));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_whole_tile_request_ends_at_the_deadline_it_is_given() {
+            // A DdsClient that records the deadline `request_dds` receives.
+            let (fs, deadlines, _t) = deadline_recording_fixture();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            fs.request_dds_until(&dds_filename(), deadline).await;
+            assert_eq!(deadlines.lock().unwrap()[..], [deadline]);
+        }
+
+        // Not gated: this one runs on macOS too.
+        #[tokio::test]
+        async fn parts_are_served_only_on_linux() {
+            let (fs, requests, _fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            read_at(&fs, ino, fh, 0, 131_072).await;
+            assert_eq!(
+                requests.load(SeqCst),
+                if cfg!(target_os = "linux") { 0 } else { 1 }
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_open_asks_once_whether_the_whole_tile_is_cached() {
+            let (fs, _requests, fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            read_at(&fs, ino, fh, 0, 131_072).await;
+            read_at(&fs, ino, fh, 11_075_584, 110_592).await;
+            assert_eq!(fake.whole_cached_asked(), 1);
+        }
+
+        /// A held part answers only the levels it has: a read that starts earlier
+        /// builds the larger part, which then answers both.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_larger_levels_part_replaces_the_held_one() {
+            let (fs, requests, fake, _t) = parts_fixture();
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            for (offset, size) in [
+                (11_075_584, 110_592),
+                (10_420_224, 131_072),
+                (11_075_584, 110_592),
+                (10_944_512, 131_072),
+            ] {
+                let data = read_at(&fs, ino, fh, offset, size).await;
+                assert_eq!(data.len(), size.min(11_184_952 - offset as u32) as usize);
+                assert!(data
+                    .iter()
+                    .zip(offset as usize..)
+                    .all(|(&b, i)| b == (i % 251) as u8));
+            }
+            assert_eq!(fake.count(TilePart::Levels(3)), 1);
+            assert_eq!(fake.count(TilePart::Levels(2)), 0);
+            assert_eq!(fake.count(TilePart::Levels(1)), 1);
+            assert_eq!(requests.load(SeqCst), 0);
+        }
+
+        /// A part has half of the read's time; the whole tile has the rest.
+        #[cfg(target_os = "linux")]
+        #[tokio::test(start_paused = true)]
+        async fn a_late_part_leaves_the_whole_tile_the_rest_of_the_time() {
+            let (fs, deadlines, _t) = deadline_recording_fixture();
+            let fake = Arc::new(FakePartSource::default());
+            fake.late();
+            let fs = fs
+                .with_timeout(Duration::from_secs(10))
+                .with_part_source(Some(Arc::clone(&fake) as _));
+            let ino = virtual_inode(&fs);
+            let fh = fs.open(test_request(), ino, 0).await.unwrap().fh;
+            let start = tokio::time::Instant::now();
+            let data = read_at(&fs, ino, fh, 11_075_584, 110_592).await;
+            assert_eq!(data[0], 11_075_584u32 as u8);
+            let half = start.elapsed();
+            assert!((5_000..5_010).contains(&half.as_millis()), "{half:?}");
+            assert_eq!(
+                deadlines.lock().unwrap()[..],
+                [start + Duration::from_secs(10)]
+            );
+            let s = fake.stats().take_sample().unwrap();
+            assert_eq!((s.fallback_deadline, s.fallback_build), (1, 0));
+            assert_eq!((s.reads_levels, s.reads_whole), (0, 1));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_read_from_a_part_is_charged_what_it_returns() {
+            let (fs, mut rx, _t) = virtual_dds_fixture_with_metrics();
+            let fs = fs.with_part_source(Some(Arc::new(FakePartSource::default())));
+            let ino = virtual_inode(&fs); // no handle, so no gauge events
+            read_at(&fs, ino, 0, 11_075_584, 110_592).await;
+            assert_eq!(drain_one_read(&mut rx), (109_368, 109_368, true));
+        }
     }
 }

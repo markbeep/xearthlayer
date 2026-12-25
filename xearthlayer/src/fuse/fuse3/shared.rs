@@ -353,6 +353,16 @@ pub trait DdsRequestor: FileAttrBuilder {
     ///
     /// Generated DDS data, or placeholder on error/timeout
     async fn request_dds_impl(&self, coords: &DdsFilename) -> Bytes {
+        let deadline = tokio::time::Instant::now() + self.generation_timeout();
+        self.request_dds_until(coords, deadline).await
+    }
+
+    /// As `request_dds_impl`, but the wait and the job end at `deadline`.
+    async fn request_dds_until(
+        &self,
+        coords: &DdsFilename,
+        deadline: tokio::time::Instant,
+    ) -> Bytes {
         // Defence in depth (R8): lit names are routed to the lit source before
         // they get here. If one arrives anyway, it must never reach the
         // coalescer or the client, whose keys would collide with the ortho tile.
@@ -362,7 +372,6 @@ pub trait DdsRequestor: FileAttrBuilder {
 
         let tile = chunk_to_tile_coords(coords);
         let context_label = self.context_label();
-        let timeout = self.generation_timeout();
 
         // Notify tile request callback for FUSE inference (fast, non-blocking)
         if let Some(callback) = self.tile_request_callback() {
@@ -401,7 +410,7 @@ pub trait DdsRequestor: FileAttrBuilder {
                         metrics.job_coalesced();
                     }
 
-                    match tokio::time::timeout(timeout, rx.recv()).await {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
                         Ok(Ok(result)) => {
                             debug!(
                                 tile = ?tile,
@@ -426,7 +435,7 @@ pub trait DdsRequestor: FileAttrBuilder {
                 CoalesceResult::NewRequest { tile, .. } => {
                     // This is the first request - do the actual work
                     let start = std::time::Instant::now();
-                    let data = self.do_request(tile, timeout, context_label).await;
+                    let data = self.do_request(tile, deadline, context_label).await;
                     let duration = start.elapsed();
 
                     // Complete the coalescer so waiting requests receive the result
@@ -438,7 +447,7 @@ pub trait DdsRequestor: FileAttrBuilder {
             }
         } else {
             // No coalescing - send request directly
-            self.do_request(tile, timeout, context_label).await
+            self.do_request(tile, deadline, context_label).await
         };
 
         // Critical: Validate DDS before returning to X-Plane
@@ -454,16 +463,16 @@ pub trait DdsRequestor: FileAttrBuilder {
     async fn do_request(
         &self,
         tile: TileCoord,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
         context_label: &'static str,
     ) -> Bytes {
         let client = self.dds_client();
         let cancellation_token = CancellationToken::new();
-        // One instant for both sides: this wait ends at it, and the job
-        // hedges the tile's stalled chunks while it is ahead (#491).
-        let deadline = tokio::time::Instant::now() + timeout;
+        let start = tokio::time::Instant::now();
 
-        // Submit request via DdsClient
+        // Submit request via DdsClient. One instant for both sides: this wait
+        // ends at it, and the job hedges the tile's stalled chunks while it
+        // is ahead (#491).
         let rx = client.request_dds(tile, cancellation_token.clone(), deadline);
 
         // Await response with timeout (instrumented for profiling)
@@ -497,15 +506,16 @@ pub trait DdsRequestor: FileAttrBuilder {
             Err(_) => {
                 // Timeout - cancel the request
                 // Enhanced logging for stall diagnosis
+                let waited_secs = start.elapsed().as_secs_f64().round() as u64;
                 error!(
                     tile_row = tile.row,
                     tile_col = tile.col,
                     tile_zoom = tile.zoom,
-                    timeout_secs = timeout.as_secs(),
+                    timeout_secs = waited_secs,
                     context = context_label,
                     "TIMEOUT: DDS generation exceeded {}s - possible executor stall. \
                      Tile: ({},{},{}) Context: {}. Returning placeholder.",
-                    timeout.as_secs(),
+                    waited_secs,
                     tile.row,
                     tile.col,
                     tile.zoom,

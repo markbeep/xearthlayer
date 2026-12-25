@@ -3,10 +3,10 @@
 //! Level `k` of a tile is its ground at chunk zoom `k` lower, so a Levels
 //! part is the whole chain of a small image made of the ancestor's chunks.
 
-use super::{TilePart, HEAD_WINDOW, TILE_PIXELS};
+use super::{tile_header, TilePart, HEAD_WINDOW, TILE_PIXELS};
 use crate::coord::{TileCoord, CHUNKS_PER_TILE_SIDE, CHUNK_PIXELS};
-use crate::dds::layout::{full_chain_levels, level_len, HEADER_LEN};
-use crate::dds::{DdsEncoder, DdsFormat, DdsHeader};
+use crate::dds::layout::{level_len, HEADER_LEN};
+use crate::dds::{DdsEncoder, DdsFormat};
 use crate::tasks::chunk_image;
 use bytes::Bytes;
 use image::RgbaImage;
@@ -89,9 +89,7 @@ pub(crate) fn encode_part(encoder: &DdsEncoder, part: TilePart, chunks: &[Bytes]
         // A level stores its blocks row by row and BC1 encodes each block
         // alone, so the strip's level 0 is the start of the tile's.
         TilePart::Head => {
-            let levels = full_chain_levels(TILE_PIXELS, TILE_PIXELS);
-            let mut head =
-                DdsHeader::new(TILE_PIXELS, TILE_PIXELS, levels, DdsFormat::BC1).to_bytes();
+            let mut head = tile_header();
             head.extend_from_slice(file.get(HEADER_LEN..HEAD_WINDOW)?);
             Bytes::from(head)
         }
@@ -174,7 +172,7 @@ mod tests {
         assert_eq!(head.len(), HEAD_WINDOW);
         assert_eq!(
             head[..128],
-            DdsHeader::new(4096, 4096, 13, DdsFormat::BC1).to_bytes()[..]
+            crate::dds::DdsHeader::new(4096, 4096, 13, DdsFormat::BC1).to_bytes()[..]
         );
         // The same 16 chunks as a whole 4096 x 256 strip: its level 0 starts the same way.
         let mut strip = image::RgbaImage::new(4096, 256);

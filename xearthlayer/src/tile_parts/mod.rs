@@ -7,6 +7,10 @@
 //! it. Sizes come from [`crate::dds::layout`].
 
 mod build;
+// The filesystem tests that use most of it run on Linux only.
+#[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod fake;
 mod source;
 pub mod stats;
 
@@ -14,7 +18,7 @@ pub use source::{ChunkPartSource, TilePartSource, PART_ENCODE_PERMITS};
 
 use crate::coord::{CHUNKS_PER_TILE_SIDE, CHUNK_PIXELS, CHUNK_ZOOM_OFFSET};
 use crate::dds::layout::{chain_len, file_len, full_chain_levels, HEADER_LEN};
-use crate::dds::DdsFormat;
+use crate::dds::{DdsFormat, DdsHeader};
 use std::ops::Range;
 
 const TILE_PIXELS: u32 = CHUNKS_PER_TILE_SIDE * CHUNK_PIXELS;
@@ -69,6 +73,12 @@ pub enum ReadPlan {
     Part(TilePart),
     /// The whole tile.
     Whole,
+}
+
+/// The header of every tile's file.
+pub fn tile_header() -> Vec<u8> {
+    let levels = full_chain_levels(TILE_PIXELS, TILE_PIXELS);
+    DdsHeader::new(TILE_PIXELS, TILE_PIXELS, levels, DdsFormat::BC1).to_bytes()
 }
 
 /// Where level `level` starts in a tile's file.
